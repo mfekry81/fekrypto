@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261223-2340 -->
+<!-- fekrypto-build 20261223-2350 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -191,7 +191,7 @@
     // Separate sorting states for both tables
     const sortStates = {
       top10: { column: 9, direction: 'desc' }, // Default: best pump potential (AI Score) first
-      market: { column: 6, direction: 'desc' }
+      market: { column: 9, direction: 'desc' } // best pump potential first, same as watchlist table
     };
 
     // Add sorting functionality
@@ -432,7 +432,7 @@
             return;
           }
         } catch(e) {}
-        const queue = pairsByVolume.slice(0, 250).map(item => item.symbol);
+        const queue = pairsByVolume.map(item => item.symbol);
         let done = 0;
         async function worker() {
           while (queue.length) {
@@ -748,7 +748,7 @@
           // Fill 5m/15m now and keep them fresh on timers below. 1h/4h
           // stream live; after 20s, REST-fill only symbols still missing.
           refreshTimeframes(['5m', '15m']);
-          seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume)));
+          setTimeout(() => seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))), 8000);
           const fillMissing = async () => {
             for (const w of ['1h', '4h']) {
               const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
@@ -796,7 +796,7 @@
           const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, parseFloat(item.quoteVolume||0), price, symbol, ping);
 
           const row = document.createElement("tr");
-          
+          row.dataset.potential = score + ping * 10;
           // Add best buy class for highlighting
           if (bestBuy) {
             row.classList.add('best-buy');
@@ -851,8 +851,12 @@
             if (cell) row.style.display = cell.textContent.toUpperCase().includes(filter) ? "" : "none";
           });
         }
-        // Apply sorting if needed
-        if (sortStates.market.column !== null) {
+        // Apply sorting if needed (default: best pump potential first)
+        if (sortStates.market.column === 9 && sortStates.market.direction === 'desc') {
+          Array.from(marketBody.rows)
+            .sort((a, b) => (parseFloat(b.dataset.potential) || 0) - (parseFloat(a.dataset.potential) || 0))
+            .forEach(row => marketBody.appendChild(row));
+        } else if (sortStates.market.column !== null) {
           const sortType = document.querySelectorAll('#marketTableInner th')[sortStates.market.column].getAttribute('data-sort');
           sortTable(marketBody, sortStates.market.column, sortType, sortStates.market.direction, 'market');
         }
