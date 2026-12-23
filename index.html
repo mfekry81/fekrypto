@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261223-2320 -->
+<!-- fekrypto-build 20261223-2330 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -190,7 +190,7 @@
     
     // Separate sorting states for both tables
     const sortStates = {
-      top10: { column: null, direction: 'desc' }, // Default: watchlist order
+      top10: { column: 9, direction: 'desc' }, // Default: best pump potential (AI Score) first
       market: { column: 6, direction: 'desc' }
     };
 
@@ -432,14 +432,17 @@
             return;
           }
         } catch(e) {}
-        const queue = pairsByVolume.map(item => item.symbol);
+        const queue = pairsByVolume.slice(0, 250).map(item => item.symbol);
         let done = 0;
         async function worker() {
           while (queue.length) {
             const symbol = queue.shift();
             try { await fetchPing(symbol); } catch(e) {}
             done++;
-            if (done % 50 === 0 && lastMarketData) renderMarket(lastMarketData);
+            if (done % 50 === 0) {
+              try { localStorage.setItem('fekryptoPing', JSON.stringify({ at: Date.now(), data: pingData })); } catch(e) {}
+              if (lastMarketData) renderMarket(lastMarketData);
+            }
           }
         }
         await Promise.all(Array.from({ length: 10 }, worker));
@@ -539,27 +542,37 @@
       row.id = 'watch-' + symbol;
       row.innerHTML = `<td data-value="${symbol}">${symbol}</td>` + '<td>—</td>'.repeat(12);
     });
-    const tickerCache = {}; // symbol -> {at, quoteVolume, ch24}
+    const tickerCache = {}; // symbol -> {at, quoteVolume, ch24, price}
+    let tickerBatchPromise = null;
     async function refreshTicker(symbol) {
       const c = tickerCache[symbol];
       if (c && Date.now() - c.at < 30000) return c;
-      try {
-        const res = await fetch(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${symbol}`);
-        const t = await res.json();
-        tickerCache[symbol] = { at: Date.now(), quoteVolume: parseFloat(t.quoteVolume || 0),
-          ch24: parseFloat(t.priceChangePercent).toFixed(2), price: parseFloat(t.lastPrice) };
-      } catch(e) { if (!c) tickerCache[symbol] = { at: Date.now(), quoteVolume: 0, ch24: null, price: null }; }
-      return tickerCache[symbol];
+      if (!tickerBatchPromise) {
+        tickerBatchPromise = (async () => {
+          try {
+            const q = new URLSearchParams({ symbols: JSON.stringify(symbols) });
+            const res = await fetch(`https://data-api.binance.vision/api/v3/ticker/24hr?${q}`);
+            if (!res.ok) throw new Error('ticker batch ' + res.status);
+            (await res.json()).forEach(t => {
+              tickerCache[t.symbol] = { at: Date.now(), quoteVolume: parseFloat(t.quoteVolume || 0),
+                ch24: parseFloat(t.priceChangePercent).toFixed(2), price: parseFloat(t.lastPrice) };
+            });
+          } catch(e) {}
+          tickerBatchPromise = null;
+        })();
+      }
+      await tickerBatchPromise;
+      return tickerCache[symbol] || { quoteVolume: 0, ch24: null, price: null };
     }
 
     function renderTopRow(symbol, price, ping) {
       const now = Date.now();
       const tick = tickerCache[symbol] || { quoteVolume: 0, ch24: null };
       const rolling = marketChanges[symbol] || {};
-      const ch5m = rolling['5m'] ?? percentChange(priceAgo(history[symbol], 5, now), price);
-      const ch15m = rolling['15m'] ?? percentChange(priceAgo(history[symbol], 15, now), price);
-      const ch1h = rolling['1h'] ?? percentChange(priceAgo(history[symbol], 60, now), price);
-      const ch4h = rolling['4h'] ?? percentChange(priceAgo(history[symbol], 240, now), price);
+      const ch5m = rolling['5m'] ?? percentChange(priceAgo(history[symbol] || [], 5, now), price);
+      const ch15m = rolling['15m'] ?? percentChange(priceAgo(history[symbol] || [], 15, now), price);
+      const ch1h = rolling['1h'] ?? percentChange(priceAgo(history[symbol] || [], 60, now), price);
+      const ch4h = rolling['4h'] ?? percentChange(priceAgo(history[symbol] || [], 240, now), price);
       const ch24 = tick.ch24;
       const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, tick.quoteVolume, price, symbol, ping);
       const row = document.getElementById('watch-' + symbol) || tableBody.insertRow();
@@ -569,7 +582,7 @@
       row.classList.remove('ping-1', 'ping-2', 'ping-3', 'ping-4', 'ping-5');
       if (ping >= 1) row.classList.add('ping-' + Math.min(ping, 5));
       const pingInfo = pingData[symbol] || {};
-      const currentVolume = pingInfo.currentVolume ?? candleData[symbol].currentCandle.volume;
+      const currentVolume = pingInfo.currentVolume ?? (candleData[symbol] ? candleData[symbol].currentCandle.volume : 0);
       const threshold = pingInfo.threshold || Math.max(50000, tick.quoteVolume / 288 * 2);
       row.innerHTML = `
           <td data-value="${symbol}">${symbol}</td>
@@ -586,7 +599,8 @@
           <td data-value="${bestBuy ? 1 : 0}">${bestBuy ? '<span class="green">✅ Best Buy</span>' : '<span class="neutral">-</span>'}</td>
           <td data-value="${now}">${formatTime(now)}</td>
         `;
-      if (sortStates.top10.column !== null) {
+      if (sortStates.top10.column !== null && now - (renderTopRow.lastSort || 0) > 5000) {
+        renderTopRow.lastSort = now;
         const sortType = document.querySelectorAll('#coinsTable th')[sortStates.top10.column].getAttribute('data-sort');
         sortTable(tableBody, sortStates.top10.column, sortType, sortStates.top10.direction, 'top10');
       }
@@ -854,8 +868,8 @@
     
     // Auto-refresh every 30 seconds
     setInterval(loadMarket, 30000);
-    setInterval(() => refreshTimeframes(['5m']), 60000);
-    setInterval(() => refreshTimeframes(['15m']), 120000);
+    setInterval(() => refreshTimeframes(['5m']), 120000);
+    setInterval(() => refreshTimeframes(['15m']), 300000);
     setInterval(() => {
       try { localStorage.removeItem('fekryptoPing'); } catch(e) {}
       if (lastMarketData) {
