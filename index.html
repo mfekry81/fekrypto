@@ -143,13 +143,13 @@
     <div style="margin-top: 20px; padding: 15px; background: #1e2329; border-radius: 4px; font-size: 13px;">
       <h4>Follow @f3kry [X, Telegram] - if you liked the script or have ideas DM me!</h4>
       <h4>Volume Ping System Explanation:</h4>
-      <p>The Ping system (Top-10 table) tracks 5-minute candles with volume above 2x that coin's average 5-minute volume:</p>
+      <p>The Ping system tracks consecutive 5-minute candles with volume above 1.5x that coin's median 5-minute volume over the last 4 hours:</p>
       <ul>
         <li><span class="green">Ping 1-2</span>: Moderate volume activity</li>
         <li><span class="yellow">Ping 3-4</span>: High volume activity - potential momentum building</li>
         <li><span class="orange">Ping 5+</span>: Very high volume activity - strong momentum signal</li>
       </ul>
-      <p>Each consecutive 5-minute candle above that coin-relative threshold increases the Ping counter. It resets when volume drops below it. AI Score is a simple momentum formula, not a prediction.</p>
+      <p>Each consecutive 5-minute candle above that coin-relative threshold increases the Ping counter, and the current candle counts live once it crosses the threshold. It resets when volume drops below it. AI Score is a simple momentum formula, not a prediction.</p>
     </div>
   </div>
 
@@ -382,6 +382,73 @@
       return data.ping;
     }
     
+
+    // Ping = consecutive completed 5m candles whose quote volume beat
+    // 1.5x the median 5m quote volume of the last ~4h, plus the current
+    // candle once it crosses that threshold live. (Market-table ping was
+    // hardcoded to 0, and Top-10 ping only started counting after the page
+    // had watched a full candle close, so the column looked dead.)
+    function computePing(klines) {
+      const now = Date.now();
+      const candles = klines.map(k => ({ open: k[0], close: k[6], volume: parseFloat(k[7]) }));
+      const completed = candles.filter(c => c.close < now);
+      const current = candles[candles.length - 1];
+      const vols = completed.slice(-48).map(c => c.volume).sort((a, b) => a - b);
+      const median = vols.length ? vols[Math.floor(vols.length / 2)] : 0;
+      const threshold = median * 1.5;
+      let ping = 0;
+      for (let i = completed.length - 1; i >= 0; i--) {
+        if (threshold > 0 && completed[i].volume > threshold) ping++;
+        else break;
+      }
+      const currentVolume = current && current.close >= now ? current.volume : 0;
+      if (threshold > 0 && currentVolume > threshold) ping++;
+      return { ping, currentVolume, threshold, updatedAt: now };
+    }
+
+    async function fetchPing(symbol) {
+      const q = new URLSearchParams({ symbol, interval: '5m', limit: '50' });
+      const res = await fetch(`https://data-api.binance.vision/api/v3/klines?${q}`);
+      if (!res.ok) throw new Error(`klines ${symbol} ${res.status}`);
+      const result = computePing(await res.json());
+      pingData[symbol] = result;
+      return result;
+    }
+
+    // Seed ping for the whole market progressively, biggest coins first,
+    // with a small request pool and a 5-minute localStorage cache so a
+    // reload does not refetch ~740 symbols.
+    let pingSeedRunning = false;
+    async function seedMarketPing(pairsByVolume) {
+      if (pingSeedRunning) return;
+      pingSeedRunning = true;
+      try {
+        try {
+          const cached = JSON.parse(localStorage.getItem('fekryptoPing') || 'null');
+          if (cached && Date.now() - cached.at < 300000) {
+            Object.assign(pingData, cached.data);
+            if (lastMarketData) renderMarket(lastMarketData);
+            return;
+          }
+        } catch(e) {}
+        const queue = pairsByVolume.map(item => item.symbol);
+        let done = 0;
+        async function worker() {
+          while (queue.length) {
+            const symbol = queue.shift();
+            try { await fetchPing(symbol); } catch(e) {}
+            done++;
+            if (done % 50 === 0 && lastMarketData) renderMarket(lastMarketData);
+          }
+        }
+        await Promise.all(Array.from({ length: 10 }, worker));
+        try { localStorage.setItem('fekryptoPing', JSON.stringify({ at: Date.now(), data: pingData })); } catch(e) {}
+        if (lastMarketData) renderMarket(lastMarketData);
+      } finally {
+        pingSeedRunning = false;
+      }
+    }
+
     // Format ping value with color and tooltip
     function formatPing(value, volume) {
       if (value >= 5) return `<span class="orange" title="Very high volume activity - strong momentum">${value} 🚀</span>`;
@@ -471,7 +538,7 @@
       const c = tickerCache[symbol];
       if (c && Date.now() - c.at < 30000) return c;
       try {
-        const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol}`);
+        const res = await fetch(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${symbol}`);
         const t = await res.json();
         tickerCache[symbol] = { at: Date.now(), quoteVolume: parseFloat(t.quoteVolume || 0),
           ch24: parseFloat(t.priceChangePercent).toFixed(2), price: parseFloat(t.lastPrice) };
@@ -495,9 +562,9 @@
       row.classList.toggle('pump-signal', bestBuy);
       row.classList.remove('ping-1', 'ping-2', 'ping-3', 'ping-4', 'ping-5');
       if (ping >= 1) row.classList.add('ping-' + Math.min(ping, 5));
-      const currentVolume = candleData[symbol].currentCandle.volume;
-      // Ping threshold relative to this coin: 2x its average 5m volume.
-      const threshold = Math.max(50000, tick.quoteVolume / 288 * 2);
+      const pingInfo = pingData[symbol] || {};
+      const currentVolume = pingInfo.currentVolume ?? candleData[symbol].currentCandle.volume;
+      const threshold = pingInfo.threshold || Math.max(50000, tick.quoteVolume / 288 * 2);
       row.innerHTML = `
           <td data-value="${symbol}">${symbol}</td>
           <td data-value="${price}">$${price.toFixed(2)}</td>
@@ -526,12 +593,14 @@
       // Seed ~4h of real 5m closes so 5m/15m/1h/4h differ from the first paint,
       // and render once from REST so the table is never empty if the socket lags.
       try {
-        const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
+        const res = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
         const klines = await res.json();
         history[symbol] = klines.map(k => ({ time: k[6], price: parseFloat(k[4]), volume: parseFloat(k[7]) }));
+        pingData[symbol] = computePing(klines);
       } catch(e) {}
       const tick = await refreshTicker(symbol);
-      if (tick.price) renderTopRow(symbol, tick.price, 0);
+      const seedPrice = tick.price || (history[symbol].length ? history[symbol][history[symbol].length - 1].price : null);
+      if (seedPrice) renderTopRow(symbol, seedPrice, (pingData[symbol] || {}).ping || 0);
 
       const ws = new WebSocket(`wss://data-stream.binance.vision/ws/${symbol.toLowerCase()}@trade`);
       ws.onmessage = async (event) => {
@@ -541,9 +610,13 @@
         history[symbol].push({time: data.T, price, volume});
         if (history[symbol].length > 5000) history[symbol].shift();
         const tick = await refreshTicker(symbol);
-        const threshold = Math.max(50000, tick.quoteVolume / 288 * 2);
+        const threshold = (pingData[symbol] || {}).threshold || Math.max(50000, tick.quoteVolume / 288 * 2);
         const ping = updateCandleWithVolume(symbol, price, volume, data.T, threshold);
-        renderTopRow(symbol, price, ping);
+        if (pingData[symbol]) {
+          pingData[symbol].currentVolume = candleData[symbol].currentCandle.volume;
+          if (threshold > 0 && pingData[symbol].currentVolume > threshold && pingData[symbol].ping === 0) pingData[symbol].ping = 1;
+        }
+        renderTopRow(symbol, price, Math.max(ping, (pingData[symbol] || {}).ping || 0));
       };
     });
 
@@ -626,7 +699,7 @@
     let marketTimeframesStarted = false;
     async function loadMarket() {
       try {
-        const res = await fetch("https://api.binance.com/api/v3/ticker/24hr");
+        const res = await fetch("https://data-api.binance.vision/api/v3/ticker/24hr");
         const data = await res.json();
         lastMarketData = data;
         const usdtPairs = data.filter(item => item.symbol.endsWith("USDT") && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
@@ -637,6 +710,7 @@
           // Fill 5m/15m now and keep them fresh on timers below. 1h/4h
           // stream live; after 20s, REST-fill only symbols still missing.
           refreshTimeframes(['5m', '15m']);
+          seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume)));
           setTimeout(async () => {
             for (const w of ['1h', '4h']) {
               const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
@@ -668,10 +742,9 @@
           // Initialize candle data for market symbols
           initCandleData(symbol);
           
-          // Average 5m volume for display. Ping is only measured on the Top-10
-          // table (real trade stream); simulating it here made it meaningless.
           const avg5mVolume = parseFloat(item.quoteVolume) / 288;
-          const ping = 0;
+          const pingInfo = pingData[symbol] || {};
+          const ping = pingInfo.ping || 0;
 
           const rolling = marketChanges[symbol] || {};
           const ch5m = rolling['5m'] ?? percentChange(priceAgo(marketHistory[symbol], 5, now), price);
@@ -704,7 +777,8 @@
             row.classList.add('ping-1');
           }
           
-          const currentVolume = avg5mVolume;
+          const currentVolume = pingInfo.currentVolume ?? avg5mVolume;
+          const pingThreshold = pingInfo.threshold || Math.max(50000, avg5mVolume * 2);
           row.innerHTML = `
             <td data-value="${symbol}">${symbol}</td>
             <td data-value="${price}">$${price.toFixed(6)}</td>
@@ -714,7 +788,7 @@
             <td data-value="${ch4h}">${formatChange(ch4h)}</td>
             <td data-value="${ch24}">${formatChange(ch24)}</td>
             <td data-value="${ping}">${formatPing(ping, currentVolume)}</td>
-            <td data-value="${currentVolume}">${createVolumeIndicator(currentVolume, Math.max(50000, avg5mVolume * 2))}</td>
+            <td data-value="${currentVolume}">${createVolumeIndicator(currentVolume, pingThreshold)}</td>
             <td data-value="${score}">${score}</td>
             <td data-value="${signal}">${
               signal === "Strong Pump 🚀" ? '<span class="green">'+signal+'</span>' :
@@ -764,6 +838,14 @@
     setInterval(loadMarket, 30000);
     setInterval(() => refreshTimeframes(['5m']), 60000);
     setInterval(() => refreshTimeframes(['15m']), 120000);
+    setInterval(() => {
+      try { localStorage.removeItem('fekryptoPing'); } catch(e) {}
+      if (lastMarketData) {
+        const pairs = lastMarketData.filter(item => item.symbol.endsWith('USDT') && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
+        seedMarketPing(pairs.sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume)));
+      }
+      symbols.forEach(symbol => fetchPing(symbol).catch(() => {}));
+    }, 300000);
 
     // Search filter
     searchBox.addEventListener("keyup", () => {
