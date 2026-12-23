@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261223-2350 -->
+<!-- fekrypto-build 20261224-0000 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -94,6 +94,7 @@
           <th data-sort="number">Price (USDT)</th>
           <th data-sort="number">Change 5m</th>
           <th data-sort="number">Change 15m</th>
+          <th data-sort="number">Change 30m</th>
           <th data-sort="number">Change 1h</th>
           <th data-sort="number">Change 4h</th>
           <th data-sort="number">Change 24h</th>
@@ -126,6 +127,7 @@
             <th data-sort="number">Price (USDT)</th>
             <th data-sort="number">Change 5m</th>
             <th data-sort="number">Change 15m</th>
+            <th data-sort="number">Change 30m</th>
             <th data-sort="number">Change 1h</th>
             <th data-sort="number">Change 4h</th>
             <th data-sort="number">Change 24h</th>
@@ -190,8 +192,8 @@
     
     // Separate sorting states for both tables
     const sortStates = {
-      top10: { column: 9, direction: 'desc' }, // Default: best pump potential (AI Score) first
-      market: { column: 9, direction: 'desc' } // best pump potential first, same as watchlist table
+      top10: { column: 10, direction: 'desc' }, // Default: best pump potential (AI Score) first
+      market: { column: 10, direction: 'desc' } // best pump potential first, same as watchlist table
     };
 
     // Add sorting functionality
@@ -540,7 +542,7 @@
     symbols.forEach(symbol => {
       const row = tableBody.insertRow();
       row.id = 'watch-' + symbol;
-      row.innerHTML = `<td data-value="${symbol}">${symbol}</td>` + '<td>—</td>'.repeat(12);
+      row.innerHTML = `<td data-value="${symbol}">${symbol}</td>` + '<td>—</td>'.repeat(13);
     });
     const tickerCache = {}; // symbol -> {at, quoteVolume, ch24, price}
     let tickerBatchPromise = null;
@@ -571,6 +573,7 @@
       const rolling = marketChanges[symbol] || {};
       const ch5m = rolling['5m'] ?? percentChange(priceAgo(history[symbol] || [], 5, now), price);
       const ch15m = rolling['15m'] ?? percentChange(priceAgo(history[symbol] || [], 15, now), price);
+      const ch30m = rolling['30m'] ?? percentChange(priceAgo(history[symbol] || [], 30, now), price);
       const ch1h = rolling['1h'] ?? percentChange(priceAgo(history[symbol] || [], 60, now), price);
       const ch4h = rolling['4h'] ?? percentChange(priceAgo(history[symbol] || [], 240, now), price);
       const ch24 = tick.ch24;
@@ -590,6 +593,7 @@
           <td data-value="${price}">$${price.toFixed(2)}</td>
           <td data-value="${ch5m}">${formatChange(ch5m)}</td>
           <td data-value="${ch15m}">${formatChange(ch15m)}</td>
+          <td data-value="${ch30m}">${formatChange(ch30m)}</td>
           <td data-value="${ch1h}">${formatChange(ch1h)}</td>
           <td data-value="${ch4h}">${formatChange(ch4h)}</td>
           <td data-value="${ch24}">${formatChange(ch24)}</td>
@@ -602,7 +606,7 @@
         `;
       if (sortStates.top10.column !== null && now - (renderTopRow.lastSort || 0) > 5000) {
         renderTopRow.lastSort = now;
-        if (sortStates.top10.column === 9 && sortStates.top10.direction === 'desc') {
+        if (sortStates.top10.column === 10 && sortStates.top10.direction === 'desc') {
           // Default order: best pumping potential first (AI Score + Ping).
           Array.from(tableBody.rows)
             .sort((a, b) => (parseFloat(b.dataset.potential) || 0) - (parseFloat(a.dataset.potential) || 0))
@@ -747,7 +751,7 @@
           marketTimeframesStarted = true;
           // Fill 5m/15m now and keep them fresh on timers below. 1h/4h
           // stream live; after 20s, REST-fill only symbols still missing.
-          refreshTimeframes(['5m', '15m']);
+          refreshTimeframes(['5m', '15m', '30m']);
           setTimeout(() => seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))), 8000);
           const fillMissing = async () => {
             for (const w of ['1h', '4h']) {
@@ -761,6 +765,7 @@
         }
       } catch(e) {
         console.error("Error fetching market data", e);
+        setTimeout(loadMarket, 5000);
       }
     }
 
@@ -787,10 +792,11 @@
           const ping = pingInfo.ping || 0;
 
           const rolling = marketChanges[symbol] || {};
-          const ch5m = rolling['5m'] ?? percentChange(priceAgo(marketHistory[symbol], 5, now), price);
-          const ch15m = rolling['15m'] ?? percentChange(priceAgo(marketHistory[symbol], 15, now), price);
-          const ch1h = rolling['1h'] ?? percentChange(priceAgo(marketHistory[symbol], 60, now), price);
-          const ch4h = rolling['4h'] ?? percentChange(priceAgo(marketHistory[symbol], 240, now), price);
+          const ch5m = rolling['5m'] ?? percentChange(priceAgo(marketHistory[symbol] || [], 5, now), price);
+          const ch15m = rolling['15m'] ?? percentChange(priceAgo(marketHistory[symbol] || [], 15, now), price);
+          const ch30m = rolling['30m'] ?? percentChange(priceAgo(marketHistory[symbol] || [], 30, now), price);
+          const ch1h = rolling['1h'] ?? percentChange(priceAgo(marketHistory[symbol] || [], 60, now), price);
+          const ch4h = rolling['4h'] ?? percentChange(priceAgo(marketHistory[symbol] || [], 240, now), price);
           const ch24 = parseFloat(item.priceChangePercent).toFixed(2);
 
           const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, parseFloat(item.quoteVolume||0), price, symbol, ping);
@@ -824,6 +830,7 @@
             <td data-value="${price}">$${price.toFixed(6)}</td>
             <td data-value="${ch5m}">${formatChange(ch5m)}</td>
             <td data-value="${ch15m}">${formatChange(ch15m)}</td>
+            <td data-value="${ch30m}">${formatChange(ch30m)}</td>
             <td data-value="${ch1h}">${formatChange(ch1h)}</td>
             <td data-value="${ch4h}">${formatChange(ch4h)}</td>
             <td data-value="${ch24}">${formatChange(ch24)}</td>
@@ -852,7 +859,7 @@
           });
         }
         // Apply sorting if needed (default: best pump potential first)
-        if (sortStates.market.column === 9 && sortStates.market.direction === 'desc') {
+        if (sortStates.market.column === 10 && sortStates.market.direction === 'desc') {
           Array.from(marketBody.rows)
             .sort((a, b) => (parseFloat(b.dataset.potential) || 0) - (parseFloat(a.dataset.potential) || 0))
             .forEach(row => marketBody.appendChild(row));
@@ -882,6 +889,7 @@
     setInterval(loadMarket, 30000);
     setInterval(() => refreshTimeframes(['5m']), 120000);
     setInterval(() => refreshTimeframes(['15m']), 300000);
+    setInterval(() => refreshTimeframes(['30m']), 300000);
     setInterval(() => {
       try { localStorage.removeItem('fekryptoPing'); } catch(e) {}
       if (lastMarketData) {
