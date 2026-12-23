@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261223-2330 -->
+<!-- fekrypto-build 20261223-2340 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -577,6 +577,7 @@
       const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, tick.quoteVolume, price, symbol, ping);
       const row = document.getElementById('watch-' + symbol) || tableBody.insertRow();
       row.id = 'watch-' + symbol;
+      row.dataset.potential = score + ping * 10; // pump potential: momentum score + ping weight
       row.classList.toggle('best-buy', bestBuy);
       row.classList.toggle('pump-signal', bestBuy);
       row.classList.remove('ping-1', 'ping-2', 'ping-3', 'ping-4', 'ping-5');
@@ -601,8 +602,15 @@
         `;
       if (sortStates.top10.column !== null && now - (renderTopRow.lastSort || 0) > 5000) {
         renderTopRow.lastSort = now;
-        const sortType = document.querySelectorAll('#coinsTable th')[sortStates.top10.column].getAttribute('data-sort');
-        sortTable(tableBody, sortStates.top10.column, sortType, sortStates.top10.direction, 'top10');
+        if (sortStates.top10.column === 9 && sortStates.top10.direction === 'desc') {
+          // Default order: best pumping potential first (AI Score + Ping).
+          Array.from(tableBody.rows)
+            .sort((a, b) => (parseFloat(b.dataset.potential) || 0) - (parseFloat(a.dataset.potential) || 0))
+            .forEach(row => tableBody.appendChild(row));
+        } else {
+          const sortType = document.querySelectorAll('#coinsTable th')[sortStates.top10.column].getAttribute('data-sort');
+          sortTable(tableBody, sortStates.top10.column, sortType, sortStates.top10.direction, 'top10');
+        }
       }
     }
 
