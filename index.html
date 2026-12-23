@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261224-0015 -->
+<!-- fekrypto-build 20261224-0030 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -635,9 +635,17 @@
       const seedPrice = tick.price || (history[symbol].length ? history[symbol][history[symbol].length - 1].price : null);
       if (seedPrice) renderTopRow(symbol, seedPrice, (pingData[symbol] || {}).ping || 0);
 
-      const ws = new WebSocket(`wss://data-stream.binance.vision/ws/${symbol.toLowerCase()}@trade`);
+    });
+
+    // One combined trade stream for all 22 watchlist symbols.
+    function startWatchlistTrades() {
+      const streams = symbols.map(sym => sym.toLowerCase() + '@trade').join('/');
+      const ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
       ws.onmessage = async (event) => {
-        const data = JSON.parse(event.data);
+        const msg = JSON.parse(event.data);
+        const data = msg.data || msg;
+        const symbol = data.s;
+        if (!symbols.includes(symbol)) return;
         const price = parseFloat(data.p);
         const volume = price * parseFloat(data.q);
         // Keep at most one point per second and prune by age, not count:
@@ -655,7 +663,11 @@
         }
         renderTopRow(symbol, price, Math.max(ping, (pingData[symbol] || {}).ping || 0));
       };
-    });
+      ws.onclose = () => setTimeout(startWatchlistTrades, 5000);
+      ws.onerror = () => { try { ws.close(); } catch(e) {} };
+    }
+    symbols.forEach(symbol => { history[symbol] = history[symbol] || []; lastSignals[symbol] = 'Neutral'; initCandleData(symbol); });
+    startWatchlistTrades();
 
 
     // --- Rolling-window timeframe changes (all symbols) ---
@@ -885,6 +897,59 @@
         console.error("Error fetching market data", e);
       }
     }
+
+    // Live market rows over WebSocket (no REST needed): accumulate every
+    // USDT mini-ticker and re-render every 5 seconds.
+    const marketMap = {};
+    let marketWsDirty = false;
+    function startMarketStream() {
+      const ws = new WebSocket('wss://data-stream.binance.vision/ws/!miniTicker@arr');
+      ws.onmessage = event => {
+        try {
+          JSON.parse(event.data).forEach(t => {
+            if (!t.s.endsWith('USDT')) return;
+            const open = parseFloat(t.o), close = parseFloat(t.c);
+            marketMap[t.s] = { symbol: t.s, lastPrice: t.c, quoteVolume: t.q,
+              priceChangePercent: open > 0 ? ((close - open) / open * 100).toFixed(2) : '0' };
+            if (symbols.includes(t.s)) {
+              tickerCache[t.s] = { at: Date.now(), quoteVolume: parseFloat(t.q || 0),
+                ch24: marketMap[t.s].priceChangePercent, price: close };
+            }
+          });
+          marketWsDirty = true;
+        } catch(e) {}
+      };
+      ws.onclose = () => setTimeout(startMarketStream, 5000);
+      ws.onerror = () => { try { ws.close(); } catch(e) {} };
+    }
+    startMarketStream();
+    setInterval(() => {
+      const rows = Object.values(marketMap);
+      if (!marketWsDirty || rows.length < 100) return;
+      marketWsDirty = false;
+      lastMarketData = rows;
+      timeframeSymbols = [...new Set([...symbols, ...rows.map(i => i.symbol)])];
+      renderMarket(rows);
+      rows.forEach(item => {
+        if (symbols.includes(item.symbol)) renderTopRow(item.symbol, parseFloat(item.lastPrice), (pingData[item.symbol] || {}).ping || 0);
+      });
+      if (!marketTimeframesStarted) {
+        marketTimeframesStarted = true;
+        setTimeout(() => refreshTimeframes(['5m']), 2000);
+        setTimeout(() => refreshTimeframes(['15m']), 25000);
+        setTimeout(() => refreshTimeframes(['30m']), 45000);
+        setTimeout(() => seedMarketPing([...rows].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))), 30000);
+        const fillMissing = async () => {
+          for (const w of ['1h', '4h']) {
+            const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
+            if (missing.length) await fetchRollingWindow(w, missing);
+          }
+          if (lastMarketData) renderMarket(lastMarketData);
+        };
+        setTimeout(fillMissing, 70000);
+        setInterval(fillMissing, 300000);
+      }
+    }, 5000);
 
     // Initial load: paint cached market rows first, then refresh live.
     try {
