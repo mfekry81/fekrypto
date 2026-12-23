@@ -180,6 +180,9 @@
 
     const symbols = ["BTCUSDT","ETHUSDT","BNBUSDT","SOLUSDT","XRPUSDT","KAVAUSDT","AVAXUSDT","SUIUSDT","SEIUSDT","YGGUSDT"];
     const history = {};
+    const marketChanges = {}; // symbol -> {'5m': %, '15m': %, '1h': %, '4h': %}
+    let timeframeSymbols = [...symbols];
+    let lastMarketData = null;
     const lastSignals = {};
     const pingData = {}; // Store ping data for each symbol
     const candleData = {}; // Store 5-minute candle data
@@ -479,10 +482,11 @@
     function renderTopRow(symbol, price, ping) {
       const now = Date.now();
       const tick = tickerCache[symbol] || { quoteVolume: 0, ch24: null };
-      const ch5m = percentChange(priceAgo(history[symbol], 5, now), price);
-      const ch15m = percentChange(priceAgo(history[symbol], 15, now), price);
-      const ch1h = percentChange(priceAgo(history[symbol], 60, now), price);
-      const ch4h = percentChange(priceAgo(history[symbol], 240, now), price);
+      const rolling = marketChanges[symbol] || {};
+      const ch5m = rolling['5m'] ?? percentChange(priceAgo(history[symbol], 5, now), price);
+      const ch15m = rolling['15m'] ?? percentChange(priceAgo(history[symbol], 15, now), price);
+      const ch1h = rolling['1h'] ?? percentChange(priceAgo(history[symbol], 60, now), price);
+      const ch4h = rolling['4h'] ?? percentChange(priceAgo(history[symbol], 240, now), price);
       const ch24 = tick.ch24;
       const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, tick.quoteVolume, price, symbol, ping);
       const row = document.getElementById(symbol) || tableBody.insertRow();
@@ -524,12 +528,12 @@
       try {
         const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
         const klines = await res.json();
-        history[symbol] = klines.map(k => ({ time: k[0], price: parseFloat(k[4]), volume: parseFloat(k[7]) }));
+        history[symbol] = klines.map(k => ({ time: k[6], price: parseFloat(k[4]), volume: parseFloat(k[7]) }));
       } catch(e) {}
       const tick = await refreshTicker(symbol);
       if (tick.price) renderTopRow(symbol, tick.price, 0);
 
-      const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${symbol.toLowerCase()}@trade`);
+      const ws = new WebSocket(`wss://data-stream.binance.vision/ws/${symbol.toLowerCase()}@trade`);
       ws.onmessage = async (event) => {
         const data = JSON.parse(event.data);
         const price = parseFloat(data.p);
@@ -543,12 +547,111 @@
       };
     });
 
+
+    // --- Rolling-window timeframe changes (all symbols) ---
+    // Binance REST supports 5m/15m/1h/4h rolling windows in batches of 100
+    // symbols. 1h/4h also stream live over WebSocket below, so REST is used
+    // for 5m/15m and as a one-time fill for any 1h/4h symbols the stream has
+    // not sent yet. (Seeding only the Top-10 table left every market-table
+    // timeframe blank until the page had been open that long.)
+    async function fetchRollingWindow(windowSize, symbolList) {
+      const ascii = symbolList.filter(sym => /^[A-Z0-9._-]+$/.test(sym));
+      const nonAscii = symbolList.filter(sym => !/^[A-Z0-9._-]+$/.test(sym));
+      const batches = [];
+      for (let i = 0; i < ascii.length; i += 100) batches.push(ascii.slice(i, i + 100));
+      const jobs = batches.map(async batch => {
+        const q = new URLSearchParams({ symbols: JSON.stringify(batch), windowSize });
+        const res = await fetch(`https://data-api.binance.vision/api/v3/ticker?${q}`);
+        if (!res.ok) throw new Error(`rolling ${windowSize} ${res.status}`);
+        return res.json();
+      });
+      // A few symbols have non-ASCII names and cannot go in a symbols batch;
+      // the single-symbol form accepts them.
+      nonAscii.forEach(sym => jobs.push((async () => {
+        const q = new URLSearchParams({ symbol: sym, windowSize });
+        const res = await fetch(`https://data-api.binance.vision/api/v3/ticker?${q}`);
+        if (!res.ok) throw new Error(`rolling ${windowSize} ${sym} ${res.status}`);
+        return [await res.json()];
+      })()));
+      const results = await Promise.allSettled(jobs);
+      let filled = 0;
+      results.forEach(r => {
+        if (r.status !== 'fulfilled') return;
+        r.value.forEach(t => {
+          if (!marketChanges[t.symbol]) marketChanges[t.symbol] = {};
+          marketChanges[t.symbol][windowSize] = parseFloat(t.priceChangePercent).toFixed(2);
+          filled++;
+        });
+      });
+      return filled;
+    }
+
+    let timeframeRefreshRunning = false;
+    async function refreshTimeframes(windows) {
+      if (timeframeRefreshRunning) return;
+      timeframeRefreshRunning = true;
+      try {
+        for (const w of windows) await fetchRollingWindow(w, timeframeSymbols);
+        if (lastMarketData) renderMarket(lastMarketData);
+      } catch(e) {
+        console.error('Error fetching timeframe changes', e);
+      } finally {
+        timeframeRefreshRunning = false;
+      }
+    }
+
+    // Live 1h/4h rolling windows for every symbol. Only changed tickers are
+    // sent each second, so accumulate them; refreshTimeframes fills gaps.
+    function startRollingStream(windowSize) {
+      // Public data stream host: same payloads, no geo restriction.
+      {
+        const ws = new WebSocket(`wss://data-stream.binance.vision/ws/!ticker_${windowSize}@arr`);
+        ws.onmessage = event => {
+          try {
+            JSON.parse(event.data).forEach(t => {
+              if (!marketChanges[t.s]) marketChanges[t.s] = {};
+              marketChanges[t.s][windowSize] = parseFloat(t.P).toFixed(2);
+            });
+          } catch(e) {}
+        };
+        ws.onclose = () => setTimeout(() => startRollingStream(windowSize), 5000);
+        ws.onerror = () => { try { ws.close(); } catch(e) {} };
+      }
+    }
+    startRollingStream('1h');
+    startRollingStream('4h');
+
     // --- Market Watch (All USDT Spot coins) ---
     const marketHistory = {};
+    let marketTimeframesStarted = false;
     async function loadMarket() {
       try {
         const res = await fetch("https://api.binance.com/api/v3/ticker/24hr");
         const data = await res.json();
+        lastMarketData = data;
+        const usdtPairs = data.filter(item => item.symbol.endsWith("USDT") && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
+        timeframeSymbols = [...new Set([...symbols, ...usdtPairs.map(item => item.symbol)])];
+        renderMarket(data);
+        if (!marketTimeframesStarted) {
+          marketTimeframesStarted = true;
+          // Fill 5m/15m now and keep them fresh on timers below. 1h/4h
+          // stream live; after 20s, REST-fill only symbols still missing.
+          refreshTimeframes(['5m', '15m']);
+          setTimeout(async () => {
+            for (const w of ['1h', '4h']) {
+              const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
+              if (missing.length) await fetchRollingWindow(w, missing);
+            }
+            if (lastMarketData) renderMarket(lastMarketData);
+          }, 20000);
+        }
+      } catch(e) {
+        console.error("Error fetching market data", e);
+      }
+    }
+
+    function renderMarket(data) {
+      try {
         const usdtPairs = data.filter(item => item.symbol.endsWith("USDT") && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
 
         marketBody.innerHTML = "";
@@ -558,7 +661,8 @@
           const symbol = item.symbol;
           const price = parseFloat(item.lastPrice);
           if (!marketHistory[symbol]) marketHistory[symbol] = [];
-          marketHistory[symbol].push({time: now, price});
+          const lastPoint = marketHistory[symbol][marketHistory[symbol].length - 1];
+          if (!lastPoint || now - lastPoint.time >= 1000) marketHistory[symbol].push({time: now, price});
           if (marketHistory[symbol].length > 5000) marketHistory[symbol].shift();
           
           // Initialize candle data for market symbols
@@ -569,10 +673,11 @@
           const avg5mVolume = parseFloat(item.quoteVolume) / 288;
           const ping = 0;
 
-          const ch5m = percentChange(priceAgo(marketHistory[symbol], 5, now), price);
-          const ch15m = percentChange(priceAgo(marketHistory[symbol], 15, now), price);
-          const ch1h = percentChange(priceAgo(marketHistory[symbol], 60, now), price);
-          const ch4h = percentChange(priceAgo(marketHistory[symbol], 240, now), price);
+          const rolling = marketChanges[symbol] || {};
+          const ch5m = rolling['5m'] ?? percentChange(priceAgo(marketHistory[symbol], 5, now), price);
+          const ch15m = rolling['15m'] ?? percentChange(priceAgo(marketHistory[symbol], 15, now), price);
+          const ch1h = rolling['1h'] ?? percentChange(priceAgo(marketHistory[symbol], 60, now), price);
+          const ch4h = rolling['4h'] ?? percentChange(priceAgo(marketHistory[symbol], 240, now), price);
           const ch24 = parseFloat(item.priceChangePercent).toFixed(2);
 
           const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, parseFloat(item.quoteVolume||0), price, symbol, ping);
@@ -625,6 +730,13 @@
           marketBody.appendChild(row);
         });
         
+        const filter = searchBox.value.toUpperCase();
+        if (filter) {
+          Array.from(marketBody.getElementsByTagName("tr")).forEach(row => {
+            const cell = row.getElementsByTagName("td")[0];
+            if (cell) row.style.display = cell.textContent.toUpperCase().includes(filter) ? "" : "none";
+          });
+        }
         // Apply sorting if needed
         if (sortStates.market.column !== null) {
           const sortType = document.querySelectorAll('#marketTableInner th')[sortStates.market.column].getAttribute('data-sort');
@@ -650,6 +762,8 @@
     
     // Auto-refresh every 30 seconds
     setInterval(loadMarket, 30000);
+    setInterval(() => refreshTimeframes(['5m']), 60000);
+    setInterval(() => refreshTimeframes(['15m']), 120000);
 
     // Search filter
     searchBox.addEventListener("keyup", () => {
