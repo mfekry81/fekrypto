@@ -189,7 +189,7 @@
     
     // Separate sorting states for both tables
     const sortStates = {
-      top10: { column: 6, direction: 'desc' }, // Default sort by 24h change (index 6)
+      top10: { column: null, direction: 'desc' }, // Default: watchlist order
       market: { column: 6, direction: 'desc' }
     };
 
@@ -533,6 +533,11 @@
     }
 
     // --- Watchlist Coins (seeded from klines, then WebSocket) ---
+    symbols.forEach(symbol => {
+      const row = tableBody.insertRow();
+      row.id = 'watch-' + symbol;
+      row.innerHTML = `<td data-value="${symbol}">${symbol}</td>` + '<td>—</td>'.repeat(12);
+    });
     const tickerCache = {}; // symbol -> {at, quoteVolume, ch24}
     async function refreshTicker(symbol) {
       const c = tickerCache[symbol];
@@ -556,8 +561,8 @@
       const ch4h = rolling['4h'] ?? percentChange(priceAgo(history[symbol], 240, now), price);
       const ch24 = tick.ch24;
       const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, tick.quoteVolume, price, symbol, ping);
-      const row = document.getElementById(symbol) || tableBody.insertRow();
-      row.id = symbol;
+      const row = document.getElementById('watch-' + symbol) || tableBody.insertRow();
+      row.id = 'watch-' + symbol;
       row.classList.toggle('best-buy', bestBuy);
       row.classList.toggle('pump-signal', bestBuy);
       row.classList.remove('ping-1', 'ping-2', 'ping-3', 'ping-4', 'ping-5');
@@ -704,6 +709,12 @@
         lastMarketData = data;
         const usdtPairs = data.filter(item => item.symbol.endsWith("USDT") && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
         timeframeSymbols = [...new Set([...symbols, ...usdtPairs.map(item => item.symbol)])];
+        usdtPairs.forEach(item => {
+          if (!symbols.includes(item.symbol)) return;
+          tickerCache[item.symbol] = { at: Date.now(), quoteVolume: parseFloat(item.quoteVolume || 0),
+            ch24: parseFloat(item.priceChangePercent).toFixed(2), price: parseFloat(item.lastPrice) };
+          renderTopRow(item.symbol, parseFloat(item.lastPrice), (pingData[item.symbol] || {}).ping || 0);
+        });
         renderMarket(data);
         if (!marketTimeframesStarted) {
           marketTimeframesStarted = true;
@@ -711,13 +722,15 @@
           // stream live; after 20s, REST-fill only symbols still missing.
           refreshTimeframes(['5m', '15m']);
           seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume)));
-          setTimeout(async () => {
+          const fillMissing = async () => {
             for (const w of ['1h', '4h']) {
               const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
               if (missing.length) await fetchRollingWindow(w, missing);
             }
             if (lastMarketData) renderMarket(lastMarketData);
-          }, 20000);
+          };
+          setTimeout(fillMissing, 20000);
+          setInterval(fillMissing, 300000);
         }
       } catch(e) {
         console.error("Error fetching market data", e);
