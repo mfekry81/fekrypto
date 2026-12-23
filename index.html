@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261224-0000 -->
+<!-- fekrypto-build 20261224-0015 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -447,7 +447,7 @@
             }
           }
         }
-        await Promise.all(Array.from({ length: 10 }, worker));
+        await Promise.all(Array.from({ length: 6 }, worker));
         try { localStorage.setItem('fekryptoPing', JSON.stringify({ at: Date.now(), data: pingData })); } catch(e) {}
         if (lastMarketData) renderMarket(lastMarketData);
       } finally {
@@ -625,6 +625,7 @@
       // Seed ~4h of real 5m closes so 5m/15m/1h/4h differ from the first paint,
       // and render once from REST so the table is never empty if the socket lags.
       try {
+        await new Promise(r => setTimeout(r, 12000));
         const res = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
         const klines = await res.json();
         history[symbol] = klines.map(k => ({ time: k[6], price: parseFloat(k[4]), volume: parseFloat(k[7]) }));
@@ -701,6 +702,7 @@
       timeframeRefreshRunning = true;
       try {
         for (const w of windows) await fetchRollingWindow(w, timeframeSymbols);
+        try { localStorage.setItem('fekryptoChanges', JSON.stringify({ at: Date.now(), data: marketChanges })); } catch(e) {}
         if (lastMarketData) renderMarket(lastMarketData);
       } catch(e) {
         console.error('Error fetching timeframe changes', e);
@@ -731,13 +733,23 @@
     startRollingStream('4h');
 
     // --- Market Watch (All USDT Spot coins) ---
+    try {
+      const cachedChanges = JSON.parse(localStorage.getItem('fekryptoChanges') || 'null');
+      if (cachedChanges && Date.now() - cachedChanges.at < 600000) Object.assign(marketChanges, cachedChanges.data);
+    } catch(e) {}
     const marketHistory = {};
     let marketTimeframesStarted = false;
     async function loadMarket() {
       try {
         const res = await fetch("https://data-api.binance.vision/api/v3/ticker/24hr");
+        if (!res.ok) throw new Error('market ticker ' + res.status);
         const data = await res.json();
+        if (!Array.isArray(data)) throw new Error('market ticker bad payload');
         lastMarketData = data;
+        try {
+          const compact = data.filter(i => i.symbol.endsWith('USDT')).map(i => ({ symbol: i.symbol, lastPrice: i.lastPrice, quoteVolume: i.quoteVolume, priceChangePercent: i.priceChangePercent }));
+          localStorage.setItem('fekryptoMarket', JSON.stringify({ at: Date.now(), data: compact }));
+        } catch(e) {}
         const usdtPairs = data.filter(item => item.symbol.endsWith("USDT") && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
         timeframeSymbols = [...new Set([...symbols, ...usdtPairs.map(item => item.symbol)])];
         usdtPairs.forEach(item => {
@@ -751,8 +763,10 @@
           marketTimeframesStarted = true;
           // Fill 5m/15m now and keep them fresh on timers below. 1h/4h
           // stream live; after 20s, REST-fill only symbols still missing.
-          refreshTimeframes(['5m', '15m', '30m']);
-          setTimeout(() => seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))), 8000);
+          setTimeout(() => refreshTimeframes(['5m']), 2000);
+          setTimeout(() => refreshTimeframes(['15m']), 25000);
+          setTimeout(() => refreshTimeframes(['30m']), 45000);
+          setTimeout(() => seedMarketPing([...usdtPairs].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))), 30000);
           const fillMissing = async () => {
             for (const w of ['1h', '4h']) {
               const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
@@ -760,12 +774,12 @@
             }
             if (lastMarketData) renderMarket(lastMarketData);
           };
-          setTimeout(fillMissing, 20000);
+          setTimeout(fillMissing, 70000);
           setInterval(fillMissing, 300000);
         }
       } catch(e) {
         console.error("Error fetching market data", e);
-        setTimeout(loadMarket, 5000);
+        setTimeout(loadMarket, 60000);
       }
     }
 
@@ -872,7 +886,15 @@
       }
     }
 
-    // Initial load
+    // Initial load: paint cached market rows first, then refresh live.
+    try {
+      const cachedMarket = JSON.parse(localStorage.getItem('fekryptoMarket') || 'null');
+      if (cachedMarket && Date.now() - cachedMarket.at < 600000) {
+        lastMarketData = cachedMarket.data;
+        timeframeSymbols = [...new Set([...symbols, ...cachedMarket.data.map(i => i.symbol)])];
+        renderMarket(cachedMarket.data);
+      }
+    } catch(e) {}
     loadMarket();
     
     // Refresh market data button
