@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- fekrypto-build 20261223-2320 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -612,8 +613,12 @@
         const data = JSON.parse(event.data);
         const price = parseFloat(data.p);
         const volume = price * parseFloat(data.q);
-        history[symbol].push({time: data.T, price, volume});
-        if (history[symbol].length > 5000) history[symbol].shift();
+        // Keep at most one point per second and prune by age, not count:
+        // BTC trades so fast that a count cap evicted the seeded 4h history
+        // within minutes and timeframe fallbacks went blank.
+        const hist = history[symbol];
+        if (!hist.length || data.T - hist[hist.length - 1].time >= 1000) hist.push({time: data.T, price, volume});
+        while (hist.length && hist[0].time < data.T - 5 * 60 * 60 * 1000) hist.shift();
         const tick = await refreshTicker(symbol);
         const threshold = (pingData[symbol] || {}).threshold || Math.max(50000, tick.quoteVolume / 288 * 2);
         const ping = updateCandleWithVolume(symbol, price, volume, data.T, threshold);
