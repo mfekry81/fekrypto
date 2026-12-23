@@ -83,7 +83,7 @@
     </div>
 
     <div class="section-title">
-      <h3>Top 10 Cryptocurrencies by Market Cap</h3>
+      <h3>Our Watchlist (22 Pairs)</h3>
     </div>
 
     <table id="coinsTable">
@@ -178,7 +178,7 @@
     const refreshMarketBtn = document.getElementById("refreshMarket");
     const togglePingBtn = document.getElementById("togglePing");
 
-    const symbols = ["BTCUSDT","ETHUSDT","BNBUSDT","SOLUSDT","XRPUSDT","KAVAUSDT","AVAXUSDT","SUIUSDT","SEIUSDT","YGGUSDT"];
+    const symbols = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "BNBUSDT", "LINKUSDT", "LTCUSDT", "ZECUSDT", "AVAXUSDT", "INJUSDT", "TAOUSDT", "ONDOUSDT", "WLDUSDT", "ARBUSDT", "SEIUSDT", "RENDERUSDT", "APTUSDT", "TIAUSDT", "SUIUSDT", "ORDIUSDT", "LPTUSDT", "AAVEUSDT"]; // Mohamed's 22-pair watchlist, same order as the bot
     const history = {};
     const marketChanges = {}; // symbol -> {'5m': %, '15m': %, '1h': %, '4h': %}
     let timeframeSymbols = [...symbols];
@@ -195,7 +195,7 @@
 
     // Add sorting functionality
     function addSortingListeners() {
-      // Top 10 table sorting
+      // Watchlist table sorting
       document.querySelectorAll('#coinsTable th[data-sort]').forEach(header => {
         header.addEventListener('click', () => {
           const columnIndex = Array.from(header.parentElement.children).indexOf(header);
@@ -532,7 +532,7 @@
       return d.toLocaleTimeString();
     }
 
-    // --- Top 10 Coins (seeded from klines, then WebSocket) ---
+    // --- Watchlist Coins (seeded from klines, then WebSocket) ---
     const tickerCache = {}; // symbol -> {at, quoteVolume, ch24}
     async function refreshTicker(symbol) {
       const c = tickerCache[symbol];
