@@ -143,13 +143,13 @@
     <div style="margin-top: 20px; padding: 15px; background: #1e2329; border-radius: 4px; font-size: 13px;">
       <h4>Follow @f3kry [X, Telegram] - if you liked the script or have ideas DM me!</h4>
       <h4>Volume Ping System Explanation:</h4>
-      <p>The Ping system tracks 5-minute candles with volume exceeding 1 million USDT:</p>
+      <p>The Ping system (Top-10 table) tracks 5-minute candles with volume above 2x that coin's average 5-minute volume:</p>
       <ul>
         <li><span class="green">Ping 1-2</span>: Moderate volume activity</li>
         <li><span class="yellow">Ping 3-4</span>: High volume activity - potential momentum building</li>
         <li><span class="orange">Ping 5+</span>: Very high volume activity - strong momentum signal</li>
       </ul>
-      <p>Each consecutive 5-minute candle with volume >1M increases the Ping counter. The counter resets if volume drops below this threshold.</p>
+      <p>Each consecutive 5-minute candle above that coin-relative threshold increases the Ping counter. It resets when volume drops below it. AI Score is a simple momentum formula, not a prediction.</p>
     </div>
   </div>
 
@@ -285,12 +285,23 @@
     }
 
     function percentChange(oldPrice, newPrice) {
+      if (!oldPrice || !isFinite(oldPrice) || !isFinite(newPrice)) return null;
       return ((newPrice - oldPrice) / oldPrice * 100).toFixed(2);
+    }
+
+    // Price `minutes` ago, or null when history does not reach that far back.
+    // (Returning the earliest price for every timeframe made 5m/15m/1h/4h identical.)
+    function priceAgo(hist, minutes, now) {
+      if (!hist.length) return null;
+      const cutoff = now - minutes * 60 * 1000;
+      if (hist[0].time > cutoff + 60000) return null;
+      const older = hist.find(h => h.time >= cutoff);
+      return older ? older.price : null;
     }
     
     function formatChange(value) {
       const num = parseFloat(value);
-      if (isNaN(num)) return `<span class="neutral">0%</span>`;
+      if (value === null || isNaN(num)) return `<span class="neutral" title="Not enough history yet">—</span>`;
       return num >= 0 
         ? `<span class="green">+${num}%</span>` 
         : `<span class="red">${num}%</span>`;
@@ -298,6 +309,7 @@
     
     // Format large numbers with K, M, B suffixes
     function formatNumber(num) {
+      if (!isFinite(num)) return '—';
       if (num >= 1000000000) {
         return (num / 1000000000).toFixed(2) + 'B';
       }
@@ -324,7 +336,7 @@
     }
     
     // Update 5-minute candle with latest trade data
-    function updateCandleWithVolume(symbol, price, volume, timestamp) {
+    function updateCandleWithVolume(symbol, price, volume, timestamp, threshold = 1000000) {
       const data = initCandleData(symbol);
       const candleStart = Math.floor(timestamp / 300000) * 300000; // 5-minute interval
       
@@ -336,7 +348,7 @@
       // Check if we need to start a new candle
       if (candleStart > data.currentCandle.startTime) {
         // Candle completed - check if volume exceeds threshold
-        if (data.currentCandle.volume > 1000000) {
+        if (data.currentCandle.volume > threshold) {
           data.ping++;
           data.lastPingUpdate = Date.now();
         } else {
@@ -382,13 +394,14 @@
         <div class="progress-container">
           <div class="progress-bar" style="width: ${percentage}%"></div>
         </div>
-        <div class="volume-info">${formatNumber(volume)} / 1M</div>
+        <div class="volume-info">${formatNumber(volume)} / ${formatNumber(threshold)}</div>
       `;
     }
     
     // Enhanced AI scoring with best buy signal and volume ping integration
     function aiScore(ch5m, ch15m, ch1h, ch4h, ch24, volume, price, symbol, ping) {
-      const c5m = parseFloat(ch5m), c15m = parseFloat(ch15m), c1h = parseFloat(ch1h), c4h = parseFloat(ch4h), c24h = parseFloat(ch24);
+      const num = v => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
+      const c5m = num(ch5m), c15m = num(ch15m), c1h = num(ch1h), c4h = num(ch4h), c24h = num(ch24);
       let score = 50;
       
       // Weighted changes with more emphasis on shorter timeframes
@@ -440,7 +453,7 @@
       return { 
         score: Math.round(score), 
         signal,
-        bestBuy: bestBuyScore >= 70
+        bestBuy: bestBuyScore >= 50
       };
     }
     
@@ -449,82 +462,39 @@
       return d.toLocaleTimeString();
     }
 
-    // --- Top 10 Coins (WebSocket) ---
-    symbols.forEach(symbol => {
-      history[symbol] = [];
-      lastSignals[symbol] = "Neutral";
-      initCandleData(symbol);
+    // --- Top 10 Coins (seeded from klines, then WebSocket) ---
+    const tickerCache = {}; // symbol -> {at, quoteVolume, ch24}
+    async function refreshTicker(symbol) {
+      const c = tickerCache[symbol];
+      if (c && Date.now() - c.at < 30000) return c;
+      try {
+        const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol}`);
+        const t = await res.json();
+        tickerCache[symbol] = { at: Date.now(), quoteVolume: parseFloat(t.quoteVolume || 0),
+          ch24: parseFloat(t.priceChangePercent).toFixed(2), price: parseFloat(t.lastPrice) };
+      } catch(e) { if (!c) tickerCache[symbol] = { at: Date.now(), quoteVolume: 0, ch24: null, price: null }; }
+      return tickerCache[symbol];
+    }
 
-      const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${symbol.toLowerCase()}@trade`);
-      ws.onmessage = async (event) => {
-        const data = JSON.parse(event.data);
-        const price = parseFloat(data.p);
-        const volume = parseFloat(data.p) * parseFloat(data.q); // Calculate quote volume
-        const timestamp = data.T;
-        
-        history[symbol].push({time: timestamp, price, volume});
-        if (history[symbol].length > 5000) history[symbol].shift();
-
-        // Update 5-minute candle with volume and get ping value
-        const ping = updateCandleWithVolume(symbol, price, volume, timestamp);
-
-        const now = Date.now();
-        function getOldPrice(minutes) {
-          const cutoff = now - minutes * 60 * 1000;
-          const older = history[symbol].find(h => h.time >= cutoff);
-          return older ? older.price : price;
-        }
-
-        const ch5m = percentChange(getOldPrice(5), price);
-        const ch15m = percentChange(getOldPrice(15), price);
-        const ch1h = percentChange(getOldPrice(60), price);
-        const ch4h = percentChange(getOldPrice(240), price);
-        const ch24 = percentChange(getOldPrice(1440), price);
-
-        let dailyVolume = 0;
-        try {
-          const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol}`);
-          const ticker = await res.json();
-          dailyVolume = parseFloat(ticker.quoteVolume || 0);
-        } catch(e) {}
-
-        const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, dailyVolume, price, symbol, ping);
-
-        const row = document.getElementById(symbol) || tableBody.insertRow();
-        row.id = symbol;
-        
-        // Add best buy class for highlighting
-        if (bestBuy) {
-          row.classList.add('best-buy');
-          row.classList.add('pump-signal');
-        } else {
-          row.classList.remove('best-buy');
-          row.classList.remove('pump-signal');
-        }
-        
-        // Add ping class for highlighting
-        row.classList.remove('ping-1', 'ping-2', 'ping-3', 'ping-4', 'ping-5');
-        if (ping >= 5) {
-          row.classList.add('ping-5');
-        } else if (ping >= 4) {
-          row.classList.add('ping-4');
-        } else if (ping >= 3) {
-          row.classList.add('ping-3');
-        } else if (ping >= 2) {
-          row.classList.add('ping-2');
-        } else if (ping >= 1) {
-          row.classList.add('ping-1');
-        }
-        
-        // Add highlight animation for ping changes
-        if (ping > 0) {
-          row.classList.add('highlight');
-          setTimeout(() => row.classList.remove('highlight'), 1500);
-        }
-        
-        const currentVolume = candleData[symbol].currentCandle.volume;
-        
-        row.innerHTML = `
+    function renderTopRow(symbol, price, ping) {
+      const now = Date.now();
+      const tick = tickerCache[symbol] || { quoteVolume: 0, ch24: null };
+      const ch5m = percentChange(priceAgo(history[symbol], 5, now), price);
+      const ch15m = percentChange(priceAgo(history[symbol], 15, now), price);
+      const ch1h = percentChange(priceAgo(history[symbol], 60, now), price);
+      const ch4h = percentChange(priceAgo(history[symbol], 240, now), price);
+      const ch24 = tick.ch24;
+      const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, tick.quoteVolume, price, symbol, ping);
+      const row = document.getElementById(symbol) || tableBody.insertRow();
+      row.id = symbol;
+      row.classList.toggle('best-buy', bestBuy);
+      row.classList.toggle('pump-signal', bestBuy);
+      row.classList.remove('ping-1', 'ping-2', 'ping-3', 'ping-4', 'ping-5');
+      if (ping >= 1) row.classList.add('ping-' + Math.min(ping, 5));
+      const currentVolume = candleData[symbol].currentCandle.volume;
+      // Ping threshold relative to this coin: 2x its average 5m volume.
+      const threshold = Math.max(50000, tick.quoteVolume / 288 * 2);
+      row.innerHTML = `
           <td data-value="${symbol}">${symbol}</td>
           <td data-value="${price}">$${price.toFixed(2)}</td>
           <td data-value="${ch5m}">${formatChange(ch5m)}</td>
@@ -533,25 +503,43 @@
           <td data-value="${ch4h}">${formatChange(ch4h)}</td>
           <td data-value="${ch24}">${formatChange(ch24)}</td>
           <td data-value="${ping}">${formatPing(ping, currentVolume)}</td>
-          <td data-value="${currentVolume}">${createVolumeIndicator(currentVolume, 1000000)}</td>
+          <td data-value="${currentVolume}">${createVolumeIndicator(currentVolume, threshold)}</td>
           <td data-value="${score}">${score}</td>
-          <td data-value="${signal}">${
-            signal === "Strong Pump 🚀" ? '<span class="green">'+signal+'</span>' :
-            signal === "Potential Pump" ? '<span class="yellow">'+signal+'</span>' :
-            signal === "Slight Bullish" ? '<span class="blue">'+signal+'</span>' :
-            signal === "Bearish 📉" ? '<span class="red">'+signal+'</span>' :
-            signal === "Strong Dump 📉" ? '<span class="red">'+signal+'</span>' :
-            '<span class="neutral">Neutral</span>'
-          }</td>
+          <td data-value="${signal}"><span class="${signal.includes('Pump') ? 'green' : signal.includes('Dump') || signal.includes('Bearish') ? 'red' : 'neutral'}">${signal}</span></td>
           <td data-value="${bestBuy ? 1 : 0}">${bestBuy ? '<span class="green">✅ Best Buy</span>' : '<span class="neutral">-</span>'}</td>
           <td data-value="${now}">${formatTime(now)}</td>
         `;
-        
-        // Apply sorting if needed
-        if (sortStates.top10.column !== null) {
-          const sortType = document.querySelectorAll('#coinsTable th')[sortStates.top10.column].getAttribute('data-sort');
-          sortTable(tableBody, sortStates.top10.column, sortType, sortStates.top10.direction, 'top10');
-        }
+      if (sortStates.top10.column !== null) {
+        const sortType = document.querySelectorAll('#coinsTable th')[sortStates.top10.column].getAttribute('data-sort');
+        sortTable(tableBody, sortStates.top10.column, sortType, sortStates.top10.direction, 'top10');
+      }
+    }
+
+    symbols.forEach(async symbol => {
+      history[symbol] = [];
+      lastSignals[symbol] = "Neutral";
+      initCandleData(symbol);
+      // Seed ~4h of real 5m closes so 5m/15m/1h/4h differ from the first paint,
+      // and render once from REST so the table is never empty if the socket lags.
+      try {
+        const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
+        const klines = await res.json();
+        history[symbol] = klines.map(k => ({ time: k[0], price: parseFloat(k[4]), volume: parseFloat(k[7]) }));
+      } catch(e) {}
+      const tick = await refreshTicker(symbol);
+      if (tick.price) renderTopRow(symbol, tick.price, 0);
+
+      const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${symbol.toLowerCase()}@trade`);
+      ws.onmessage = async (event) => {
+        const data = JSON.parse(event.data);
+        const price = parseFloat(data.p);
+        const volume = price * parseFloat(data.q);
+        history[symbol].push({time: data.T, price, volume});
+        if (history[symbol].length > 5000) history[symbol].shift();
+        const tick = await refreshTicker(symbol);
+        const threshold = Math.max(50000, tick.quoteVolume / 288 * 2);
+        const ping = updateCandleWithVolume(symbol, price, volume, data.T, threshold);
+        renderTopRow(symbol, price, ping);
       };
     });
 
@@ -561,7 +549,7 @@
       try {
         const res = await fetch("https://api.binance.com/api/v3/ticker/24hr");
         const data = await res.json();
-        const usdtPairs = data.filter(item => item.symbol.endsWith("USDT"));
+        const usdtPairs = data.filter(item => item.symbol.endsWith("USDT") && parseFloat(item.lastPrice) > 0 && parseFloat(item.quoteVolume) > 0);
 
         marketBody.innerHTML = "";
         const now = Date.now();
@@ -576,21 +564,15 @@
           // Initialize candle data for market symbols
           initCandleData(symbol);
           
-          // For market data, we'll simulate 5m volume using 1/288th of the 24h volume
-          // (since there are 288 5-minute intervals in 24 hours)
-          const simulatedVolume = parseFloat(item.quoteVolume) / 288;
-          const ping = updateCandleWithVolume(symbol, price, simulatedVolume, now);
+          // Average 5m volume for display. Ping is only measured on the Top-10
+          // table (real trade stream); simulating it here made it meaningless.
+          const avg5mVolume = parseFloat(item.quoteVolume) / 288;
+          const ping = 0;
 
-          function getOldPrice(minutes) {
-            const cutoff = now - minutes * 60 * 1000;
-            const older = marketHistory[symbol].find(h => h.time >= cutoff);
-            return older ? older.price : price;
-          }
-          
-          const ch5m = percentChange(getOldPrice(5), price);
-          const ch15m = percentChange(getOldPrice(15), price);
-          const ch1h = percentChange(getOldPrice(60), price);
-          const ch4h = percentChange(getOldPrice(240), price);
+          const ch5m = percentChange(priceAgo(marketHistory[symbol], 5, now), price);
+          const ch15m = percentChange(priceAgo(marketHistory[symbol], 15, now), price);
+          const ch1h = percentChange(priceAgo(marketHistory[symbol], 60, now), price);
+          const ch4h = percentChange(priceAgo(marketHistory[symbol], 240, now), price);
           const ch24 = parseFloat(item.priceChangePercent).toFixed(2);
 
           const { score, signal, bestBuy } = aiScore(ch5m, ch15m, ch1h, ch4h, ch24, parseFloat(item.quoteVolume||0), price, symbol, ping);
@@ -617,8 +599,7 @@
             row.classList.add('ping-1');
           }
           
-          const currentVolume = candleData[symbol].currentCandle.volume;
-          
+          const currentVolume = avg5mVolume;
           row.innerHTML = `
             <td data-value="${symbol}">${symbol}</td>
             <td data-value="${price}">$${price.toFixed(6)}</td>
@@ -628,7 +609,7 @@
             <td data-value="${ch4h}">${formatChange(ch4h)}</td>
             <td data-value="${ch24}">${formatChange(ch24)}</td>
             <td data-value="${ping}">${formatPing(ping, currentVolume)}</td>
-            <td data-value="${currentVolume}">${createVolumeIndicator(currentVolume, 1000000)}</td>
+            <td data-value="${currentVolume}">${createVolumeIndicator(currentVolume, Math.max(50000, avg5mVolume * 2))}</td>
             <td data-value="${score}">${score}</td>
             <td data-value="${signal}">${
               signal === "Strong Pump 🚀" ? '<span class="green">'+signal+'</span>' :
