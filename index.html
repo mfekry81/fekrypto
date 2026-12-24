@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261224-0040 -->
+<!-- fekrypto-build 20261224-1230 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -81,7 +81,8 @@
       <h2>🚀 Binance Real-Time Dashboard - by @f3kry</h2>
       </div>
       <div class="last-updated" id="datetime"></div>
-      <div class="last-updated" id="build">build 20261224-0040</div>
+      <div class="last-updated" id="build">build 20261224-1230</div>
+      <div class="last-updated" id="diag">status: starting</div>
     </div>
 
     <div class="section-title">
@@ -198,13 +199,17 @@
     };
 
     // REST must never hang the live streams: every request times out.
+    const diag = { ws: 'init', mini: 0, t1h: 0, t4h: 0, trades: 0, restErr: '-', rowErr: 0 };
     async function fetchJSON(url, ms = 8000) {
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), ms);
       try {
         const res = await fetch(url, { signal: ctl.signal });
-        if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         return await res.json();
+      } catch(e) {
+        diag.restErr = url.split('/api/v3/')[1].split('?')[0] + ' ' + (e && e.message || e);
+        throw e;
       } finally { clearTimeout(t); }
     }
 
@@ -780,7 +785,7 @@
         marketBody.innerHTML = "";
         const now = Date.now();
 
-        usdtPairs.forEach(item => {
+        usdtPairs.forEach(item => { try {
           const symbol = item.symbol;
           const price = parseFloat(item.lastPrice);
           if (!marketHistory[symbol]) marketHistory[symbol] = [];
@@ -853,6 +858,7 @@
             <td data-value="${now}">${formatTime(now)}</td>
           `;
           marketBody.appendChild(row);
+          } catch(e) { diag.rowErr++; diag.restErr = 'row ' + (e && e.message || e); }
         });
         
         const filter = searchBox.value.toUpperCase();
@@ -886,12 +892,14 @@
       const streams = ['!miniTicker@arr', '!ticker_1h@arr', '!ticker_4h@arr',
         ...symbols.map(sym => sym.toLowerCase() + '@trade')].join('/');
       const ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
+      diag.ws = 'connecting';
+      ws.onopen = () => { diag.ws = 'open'; };
       ws.onmessage = event => {
         try {
           const msg = JSON.parse(event.data);
           const stream = msg.stream || '';
           const data = msg.data;
-          if (stream === '!miniTicker@arr') {
+          if (stream === '!miniTicker@arr') { diag.mini++;
             data.forEach(t => {
               if (!t.s.endsWith('USDT')) return;
               const open = parseFloat(t.o), close = parseFloat(t.c);
@@ -905,16 +913,17 @@
             marketWsDirty = true;
           } else if (stream === '!ticker_1h@arr' || stream === '!ticker_4h@arr') {
             const w = stream.includes('_1h') ? '1h' : '4h';
+            if (w === '1h') diag.t1h++; else diag.t4h++;
             data.forEach(t => {
               if (!marketChanges[t.s]) marketChanges[t.s] = {};
               marketChanges[t.s][w] = parseFloat(t.P).toFixed(2);
             });
-          } else if (stream.endsWith('@trade')) {
+          } else if (stream.endsWith('@trade')) { diag.trades++;
             handleTrade(data);
           }
         } catch(e) { console.error('stream message', e); }
       };
-      ws.onclose = () => setTimeout(startCombinedStream, 5000);
+      ws.onclose = e => { diag.ws = 'closed ' + e.code; setTimeout(startCombinedStream, 5000); };
       ws.onerror = () => { try { ws.close(); } catch(e) {} };
     }
     startCombinedStream();
@@ -922,7 +931,7 @@
       const rows = Object.values(marketMap);
       // Render progressively from 20 rows: mini-ticker only sends changed
       // symbols, so waiting for 100+ delayed first paint for minutes.
-      if (!marketWsDirty || rows.length < 20) return;
+      if (!marketWsDirty || rows.length === 0) return;
       marketWsDirty = false;
       lastMarketData = rows;
       timeframeSymbols = [...new Set([...symbols, ...rows.map(i => i.symbol)])];
@@ -948,6 +957,24 @@
       }
     }, 3000);
 
+    // Watchlist timeframes straight from REST, one small batch per window,
+    // sequential — never gated on the market table loading.
+    async function refreshWatchlistTimeframes() {
+      for (const w of ['5m', '15m', '30m', '1h', '4h']) {
+        await fetchRollingWindow(w, symbols);
+        symbols.forEach(sym => {
+          const tick = tickerCache[sym];
+          if (tick && tick.price) renderTopRow(sym, tick.price, (pingData[sym] || {}).ping || 0);
+        });
+      }
+    }
+    setTimeout(refreshWatchlistTimeframes, 3000);
+    setInterval(refreshWatchlistTimeframes, 180000);
+    setInterval(() => {
+      const el = document.getElementById('diag');
+      if (el) el.textContent = `status: ws=${diag.ws} mini=${diag.mini} 1h=${diag.t1h} 4h=${diag.t4h} trades=${diag.trades} marketMap=${Object.keys(marketMap).length} marketRows=${marketBody.rows.length} rowErr=${diag.rowErr} lastErr=${diag.restErr}`;
+    }, 2000);
+
     // Initial load: paint cached market rows first, then refresh live.
     try {
       const cachedMarket = JSON.parse(localStorage.getItem('fekryptoMarket') || 'null');
@@ -957,7 +984,7 @@
         renderMarket(cachedMarket.data);
       }
     } catch(e) {}
-    loadMarket();
+    setTimeout(loadMarket, 6000);
     
     // Refresh market data button
     refreshMarketBtn.addEventListener('click', loadMarket);
