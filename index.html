@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fekrypto-build 20261224-0030 -->
+<!-- fekrypto-build 20261224-0040 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -81,6 +81,7 @@
       <h2>🚀 Binance Real-Time Dashboard - by @f3kry</h2>
       </div>
       <div class="last-updated" id="datetime"></div>
+      <div class="last-updated" id="build">build 20261224-0040</div>
     </div>
 
     <div class="section-title">
@@ -195,6 +196,17 @@
       top10: { column: 10, direction: 'desc' }, // Default: best pump potential (AI Score) first
       market: { column: 10, direction: 'desc' } // best pump potential first, same as watchlist table
     };
+
+    // REST must never hang the live streams: every request times out.
+    async function fetchJSON(url, ms = 8000) {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), ms);
+      try {
+        const res = await fetch(url, { signal: ctl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + url);
+        return await res.json();
+      } finally { clearTimeout(t); }
+    }
 
     // Add sorting functionality
     function addSortingListeners() {
@@ -411,9 +423,7 @@
 
     async function fetchPing(symbol) {
       const q = new URLSearchParams({ symbol, interval: '5m', limit: '50' });
-      const res = await fetch(`https://data-api.binance.vision/api/v3/klines?${q}`);
-      if (!res.ok) throw new Error(`klines ${symbol} ${res.status}`);
-      const result = computePing(await res.json());
+      const result = computePing(await fetchJSON(`https://data-api.binance.vision/api/v3/klines?${q}`));
       pingData[symbol] = result;
       return result;
     }
@@ -434,7 +444,7 @@
             return;
           }
         } catch(e) {}
-        const queue = pairsByVolume.map(item => item.symbol);
+        const queue = pairsByVolume.slice(0, 300).map(item => item.symbol);
         let done = 0;
         async function worker() {
           while (queue.length) {
@@ -447,7 +457,7 @@
             }
           }
         }
-        await Promise.all(Array.from({ length: 6 }, worker));
+        await Promise.all(Array.from({ length: 3 }, worker));
         try { localStorage.setItem('fekryptoPing', JSON.stringify({ at: Date.now(), data: pingData })); } catch(e) {}
         if (lastMarketData) renderMarket(lastMarketData);
       } finally {
@@ -553,9 +563,7 @@
         tickerBatchPromise = (async () => {
           try {
             const q = new URLSearchParams({ symbols: JSON.stringify(symbols) });
-            const res = await fetch(`https://data-api.binance.vision/api/v3/ticker/24hr?${q}`);
-            if (!res.ok) throw new Error('ticker batch ' + res.status);
-            (await res.json()).forEach(t => {
+            (await fetchJSON(`https://data-api.binance.vision/api/v3/ticker/24hr?${q}`)).forEach(t => {
               tickerCache[t.symbol] = { at: Date.now(), quoteVolume: parseFloat(t.quoteVolume || 0),
                 ch24: parseFloat(t.priceChangePercent).toFixed(2), price: parseFloat(t.lastPrice) };
             });
@@ -618,16 +626,16 @@
       }
     }
 
-    symbols.forEach(async symbol => {
+    symbols.forEach(async (symbol, idx) => {
       history[symbol] = [];
       lastSignals[symbol] = "Neutral";
       initCandleData(symbol);
-      // Seed ~4h of real 5m closes so 5m/15m/1h/4h differ from the first paint,
-      // and render once from REST so the table is never empty if the socket lags.
+      // Seed ~4h of real 5m closes so 5m/15m/1h/4h differ from the first paint.
+      // Staggered + timed out so 22 simultaneous REST calls cannot saturate
+      // the browser connection pool and starve the live streams.
       try {
-        await new Promise(r => setTimeout(r, 12000));
-        const res = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
-        const klines = await res.json();
+        await new Promise(r => setTimeout(r, 1500 + idx * 500));
+        const klines = await fetchJSON(`https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=5m&limit=50`);
         history[symbol] = klines.map(k => ({ time: k[6], price: parseFloat(k[4]), volume: parseFloat(k[7]) }));
         pingData[symbol] = computePing(klines);
       } catch(e) {}
@@ -637,38 +645,31 @@
 
     });
 
-    // One combined trade stream for all 22 watchlist symbols.
-    function startWatchlistTrades() {
-      const streams = symbols.map(sym => sym.toLowerCase() + '@trade').join('/');
-      const ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
-      ws.onmessage = async (event) => {
-        const msg = JSON.parse(event.data);
-        const data = msg.data || msg;
-        const symbol = data.s;
-        if (!symbols.includes(symbol)) return;
-        const price = parseFloat(data.p);
-        const volume = price * parseFloat(data.q);
-        // Keep at most one point per second and prune by age, not count:
-        // BTC trades so fast that a count cap evicted the seeded 4h history
-        // within minutes and timeframe fallbacks went blank.
-        const hist = history[symbol];
-        if (!hist.length || data.T - hist[hist.length - 1].time >= 1000) hist.push({time: data.T, price, volume});
-        while (hist.length && hist[0].time < data.T - 5 * 60 * 60 * 1000) hist.shift();
-        const tick = await refreshTicker(symbol);
-        const threshold = (pingData[symbol] || {}).threshold || Math.max(50000, tick.quoteVolume / 288 * 2);
-        const ping = updateCandleWithVolume(symbol, price, volume, data.T, threshold);
-        if (pingData[symbol]) {
-          pingData[symbol].currentVolume = candleData[symbol].currentCandle.volume;
-          if (threshold > 0 && pingData[symbol].currentVolume > threshold && pingData[symbol].ping === 0) pingData[symbol].ping = 1;
-        }
-        renderTopRow(symbol, price, Math.max(ping, (pingData[symbol] || {}).ping || 0));
-      };
-      ws.onclose = () => setTimeout(startWatchlistTrades, 5000);
-      ws.onerror = () => { try { ws.close(); } catch(e) {} };
+    // Trade messages arrive on the single combined socket below. Rendering
+    // is synchronous and throttled: awaiting REST here blocked every row
+    // behind rate-limited requests and left only the REST-seeded rows.
+    const lastTradeRender = {};
+    function handleTrade(data) {
+      const symbol = data.s;
+      if (!symbols.includes(symbol)) return;
+      const price = parseFloat(data.p);
+      const volume = price * parseFloat(data.q);
+      const hist = history[symbol] || (history[symbol] = []);
+      if (!hist.length || data.T - hist[hist.length - 1].time >= 1000) hist.push({time: data.T, price, volume});
+      while (hist.length && hist[0].time < data.T - 5 * 60 * 60 * 1000) hist.shift();
+      const tick = tickerCache[symbol] || { quoteVolume: 0 };
+      const threshold = (pingData[symbol] || {}).threshold || Math.max(50000, tick.quoteVolume / 288 * 2);
+      const ping = updateCandleWithVolume(symbol, price, volume, data.T, threshold);
+      if (pingData[symbol]) {
+        pingData[symbol].currentVolume = candleData[symbol].currentCandle.volume;
+        if (threshold > 0 && pingData[symbol].currentVolume > threshold && pingData[symbol].ping === 0) pingData[symbol].ping = 1;
+      }
+      const now = Date.now();
+      if (now - (lastTradeRender[symbol] || 0) < 500) return;
+      lastTradeRender[symbol] = now;
+      renderTopRow(symbol, price, Math.max(ping, (pingData[symbol] || {}).ping || 0));
     }
     symbols.forEach(symbol => { history[symbol] = history[symbol] || []; lastSignals[symbol] = 'Neutral'; initCandleData(symbol); });
-    startWatchlistTrades();
-
 
     // --- Rolling-window timeframe changes (all symbols) ---
     // Binance REST supports 5m/15m/1h/4h rolling windows in batches of 100
@@ -678,34 +679,31 @@
     // timeframe blank until the page had been open that long.)
     async function fetchRollingWindow(windowSize, symbolList) {
       const ascii = symbolList.filter(sym => /^[A-Z0-9._-]+$/.test(sym));
-      const nonAscii = symbolList.filter(sym => !/^[A-Z0-9._-]+$/.test(sym));
-      const batches = [];
-      for (let i = 0; i < ascii.length; i += 100) batches.push(ascii.slice(i, i + 100));
-      const jobs = batches.map(async batch => {
-        const q = new URLSearchParams({ symbols: JSON.stringify(batch), windowSize });
-        const res = await fetch(`https://data-api.binance.vision/api/v3/ticker?${q}`);
-        if (!res.ok) throw new Error(`rolling ${windowSize} ${res.status}`);
-        return res.json();
-      });
-      // A few symbols have non-ASCII names and cannot go in a symbols batch;
-      // the single-symbol form accepts them.
-      nonAscii.forEach(sym => jobs.push((async () => {
-        const q = new URLSearchParams({ symbol: sym, windowSize });
-        const res = await fetch(`https://data-api.binance.vision/api/v3/ticker?${q}`);
-        if (!res.ok) throw new Error(`rolling ${windowSize} ${sym} ${res.status}`);
-        return [await res.json()];
-      })()));
-      const results = await Promise.allSettled(jobs);
       let filled = 0;
-      results.forEach(r => {
-        if (r.status !== 'fulfilled') return;
-        r.value.forEach(t => {
-          if (!marketChanges[t.symbol]) marketChanges[t.symbol] = {};
-          marketChanges[t.symbol][windowSize] = parseFloat(t.priceChangePercent).toFixed(2);
-          filled++;
-        });
-      });
+      // Sequential batches with a pause: parallel batches + ping seeding +
+      // market reloads tripped Binance rate limits and froze the tables.
+      for (let i = 0; i < ascii.length; i += 100) {
+        const batch = ascii.slice(i, i + 100);
+        try {
+          const q = new URLSearchParams({ symbols: JSON.stringify(batch), windowSize });
+          const rows = await fetchJSON(`https://data-api.binance.vision/api/v3/ticker?${q}`, 10000);
+          rows.forEach(t => {
+            if (!marketChanges[t.symbol]) marketChanges[t.symbol] = {};
+            marketChanges[t.symbol][windowSize] = parseFloat(t.priceChangePercent).toFixed(2);
+            filled++;
+          });
+        } catch(e) { console.error('rolling', windowSize, e); }
+        await new Promise(r => setTimeout(r, 1500));
+      }
       return filled;
+    }
+
+    // Timeframe REST only for the watchlist + top 300 by volume; illiquid
+    // rows fill from accumulated stream history instead of hammering REST.
+    function timeframeTargets() {
+      const rows = (lastMarketData || []).filter(i => i.symbol.endsWith('USDT'));
+      const top = [...rows].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume)).slice(0, 300).map(i => i.symbol);
+      return [...new Set([...symbols, ...top])];
     }
 
     let timeframeRefreshRunning = false;
@@ -713,7 +711,7 @@
       if (timeframeRefreshRunning) return;
       timeframeRefreshRunning = true;
       try {
-        for (const w of windows) await fetchRollingWindow(w, timeframeSymbols);
+        for (const w of windows) await fetchRollingWindow(w, timeframeTargets());
         try { localStorage.setItem('fekryptoChanges', JSON.stringify({ at: Date.now(), data: marketChanges })); } catch(e) {}
         if (lastMarketData) renderMarket(lastMarketData);
       } catch(e) {
@@ -723,26 +721,7 @@
       }
     }
 
-    // Live 1h/4h rolling windows for every symbol. Only changed tickers are
-    // sent each second, so accumulate them; refreshTimeframes fills gaps.
-    function startRollingStream(windowSize) {
-      // Public data stream host: same payloads, no geo restriction.
-      {
-        const ws = new WebSocket(`wss://data-stream.binance.vision/ws/!ticker_${windowSize}@arr`);
-        ws.onmessage = event => {
-          try {
-            JSON.parse(event.data).forEach(t => {
-              if (!marketChanges[t.s]) marketChanges[t.s] = {};
-              marketChanges[t.s][windowSize] = parseFloat(t.P).toFixed(2);
-            });
-          } catch(e) {}
-        };
-        ws.onclose = () => setTimeout(() => startRollingStream(windowSize), 5000);
-        ws.onerror = () => { try { ws.close(); } catch(e) {} };
-      }
-    }
-    startRollingStream('1h');
-    startRollingStream('4h');
+    // Live 1h/4h rolling windows arrive on the combined socket below.
 
     // --- Market Watch (All USDT Spot coins) ---
     try {
@@ -753,9 +732,8 @@
     let marketTimeframesStarted = false;
     async function loadMarket() {
       try {
-        const res = await fetch("https://data-api.binance.vision/api/v3/ticker/24hr");
-        if (!res.ok) throw new Error('market ticker ' + res.status);
-        const data = await res.json();
+        if (Object.keys(marketMap).length >= 100) return; // stream already live
+        const data = await fetchJSON("https://data-api.binance.vision/api/v3/ticker/24hr", 12000);
         if (!Array.isArray(data)) throw new Error('market ticker bad payload');
         lastMarketData = data;
         try {
@@ -791,7 +769,7 @@
         }
       } catch(e) {
         console.error("Error fetching market data", e);
-        setTimeout(loadMarket, 60000);
+        setTimeout(loadMarket, 120000);
       }
     }
 
@@ -898,34 +876,53 @@
       }
     }
 
-    // Live market rows over WebSocket (no REST needed): accumulate every
-    // USDT mini-ticker and re-render every 5 seconds.
+    // ONE combined socket for everything live: market mini-tickers, 1h/4h
+    // rolling windows and watchlist trades. (Four separate sockets plus
+    // REST-blocked rendering left the market table empty in Mohamed's
+    // browser while VM tests passed.)
     const marketMap = {};
     let marketWsDirty = false;
-    function startMarketStream() {
-      const ws = new WebSocket('wss://data-stream.binance.vision/ws/!miniTicker@arr');
+    function startCombinedStream() {
+      const streams = ['!miniTicker@arr', '!ticker_1h@arr', '!ticker_4h@arr',
+        ...symbols.map(sym => sym.toLowerCase() + '@trade')].join('/');
+      const ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
       ws.onmessage = event => {
         try {
-          JSON.parse(event.data).forEach(t => {
-            if (!t.s.endsWith('USDT')) return;
-            const open = parseFloat(t.o), close = parseFloat(t.c);
-            marketMap[t.s] = { symbol: t.s, lastPrice: t.c, quoteVolume: t.q,
-              priceChangePercent: open > 0 ? ((close - open) / open * 100).toFixed(2) : '0' };
-            if (symbols.includes(t.s)) {
-              tickerCache[t.s] = { at: Date.now(), quoteVolume: parseFloat(t.q || 0),
-                ch24: marketMap[t.s].priceChangePercent, price: close };
-            }
-          });
-          marketWsDirty = true;
-        } catch(e) {}
+          const msg = JSON.parse(event.data);
+          const stream = msg.stream || '';
+          const data = msg.data;
+          if (stream === '!miniTicker@arr') {
+            data.forEach(t => {
+              if (!t.s.endsWith('USDT')) return;
+              const open = parseFloat(t.o), close = parseFloat(t.c);
+              marketMap[t.s] = { symbol: t.s, lastPrice: t.c, quoteVolume: t.q,
+                priceChangePercent: open > 0 ? ((close - open) / open * 100).toFixed(2) : '0' };
+              if (symbols.includes(t.s)) {
+                tickerCache[t.s] = { at: Date.now(), quoteVolume: parseFloat(t.q || 0),
+                  ch24: marketMap[t.s].priceChangePercent, price: close };
+              }
+            });
+            marketWsDirty = true;
+          } else if (stream === '!ticker_1h@arr' || stream === '!ticker_4h@arr') {
+            const w = stream.includes('_1h') ? '1h' : '4h';
+            data.forEach(t => {
+              if (!marketChanges[t.s]) marketChanges[t.s] = {};
+              marketChanges[t.s][w] = parseFloat(t.P).toFixed(2);
+            });
+          } else if (stream.endsWith('@trade')) {
+            handleTrade(data);
+          }
+        } catch(e) { console.error('stream message', e); }
       };
-      ws.onclose = () => setTimeout(startMarketStream, 5000);
+      ws.onclose = () => setTimeout(startCombinedStream, 5000);
       ws.onerror = () => { try { ws.close(); } catch(e) {} };
     }
-    startMarketStream();
+    startCombinedStream();
     setInterval(() => {
       const rows = Object.values(marketMap);
-      if (!marketWsDirty || rows.length < 100) return;
+      // Render progressively from 20 rows: mini-ticker only sends changed
+      // symbols, so waiting for 100+ delayed first paint for minutes.
+      if (!marketWsDirty || rows.length < 20) return;
       marketWsDirty = false;
       lastMarketData = rows;
       timeframeSymbols = [...new Set([...symbols, ...rows.map(i => i.symbol)])];
@@ -933,15 +930,15 @@
       rows.forEach(item => {
         if (symbols.includes(item.symbol)) renderTopRow(item.symbol, parseFloat(item.lastPrice), (pingData[item.symbol] || {}).ping || 0);
       });
-      if (!marketTimeframesStarted) {
+      if (!marketTimeframesStarted && rows.length >= 100) {
         marketTimeframesStarted = true;
         setTimeout(() => refreshTimeframes(['5m']), 2000);
-        setTimeout(() => refreshTimeframes(['15m']), 25000);
-        setTimeout(() => refreshTimeframes(['30m']), 45000);
+        setTimeout(() => refreshTimeframes(['15m']), 20000);
+        setTimeout(() => refreshTimeframes(['30m']), 40000);
         setTimeout(() => seedMarketPing([...rows].sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))), 30000);
         const fillMissing = async () => {
           for (const w of ['1h', '4h']) {
-            const missing = timeframeSymbols.filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
+            const missing = timeframeTargets().filter(sym => !marketChanges[sym] || marketChanges[sym][w] === undefined);
             if (missing.length) await fetchRollingWindow(w, missing);
           }
           if (lastMarketData) renderMarket(lastMarketData);
@@ -949,7 +946,7 @@
         setTimeout(fillMissing, 70000);
         setInterval(fillMissing, 300000);
       }
-    }, 5000);
+    }, 3000);
 
     // Initial load: paint cached market rows first, then refresh live.
     try {
@@ -973,8 +970,8 @@
     });
     
     // Auto-refresh every 30 seconds
-    setInterval(loadMarket, 30000);
-    setInterval(() => refreshTimeframes(['5m']), 120000);
+    setInterval(loadMarket, 300000);
+    setInterval(() => refreshTimeframes(['5m']), 180000);
     setInterval(() => refreshTimeframes(['15m']), 300000);
     setInterval(() => refreshTimeframes(['30m']), 300000);
     setInterval(() => {
